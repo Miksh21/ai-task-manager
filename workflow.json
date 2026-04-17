@@ -6,14 +6,14 @@
         "rule": {
           "interval": [
             {
-              "field": "minutes",
-              "minutesInterval": 15
+              "field": "cronExpression",
+              "expression": "*/15 9-16 * * 1-5"
             }
           ]
         }
       },
       "id": "a2059903-e0f5-4df5-9275-ee8de0ba864a",
-      "name": "Signal Collector (15min work / 4h off)",
+      "name": "Signal Collector (work hours)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.3,
       "position": [
@@ -23,7 +23,7 @@
     },
     {
       "parameters": {
-        "jsCode": "\nconst now = new Date();\nconst cetOffset = 1;\nconst cetHour = (now.getUTCHours() + cetOffset) % 24;\nconst dayOfWeek = now.getUTCDay();\n\nconst isWorkday = dayOfWeek >= 1 && dayOfWeek <= 5;\nconst isWorkHour = cetHour >= 9 && cetHour < 17;\nconst isWorkTime = isWorkday && isWorkHour;\n\nconst staticData = $getWorkflowStaticData('global');\n\n// Throttle schedule:\n// - Work hours (Mon-Fri 9-17 CET): every 15min (scheduler fires every 15min, all pass)\n// - Off hours: every 4h (scheduler still fires every 15min, but we gate)\nlet shouldProceed = isWorkTime;\n\nif (!isWorkTime) {\n  const lastOffHoursRun = staticData.lastOffHoursRun || 0;\n  const fourHoursMs = 4 * 60 * 60 * 1000;\n  if ((Date.now() - lastOffHoursRun) >= fourHoursMs) {\n    shouldProceed = true;\n    staticData.lastOffHoursRun = Date.now();\n  }\n}\n\nconst lastFetchTimestamp = staticData.lastFetchTimestamp || new Date(Date.now() - 60 * 60 * 1000).toISOString();\nif (shouldProceed) {\n  staticData.lastFetchTimestamp = now.toISOString();\n}\n\nreturn [{\n  json: {\n    shouldProceed,\n    isWorkTime,\n    cetHour,\n    dayOfWeek,\n    lastFetchTimestamp\n  }\n}];\n"
+        "jsCode": "\n// Tracks lastFetchTimestamp pointer. Gating done at trigger level.\n// Triggers:\n//   - Signal Collector (work hours): cron '*/15 9-16 * * 1-5' (Prague tz)\n//   - Off-Hours Trigger (4h): cron '30 1,5,9,13,17,21 * * *' UTC\nconst now = new Date();\nconst cetOffset = 1;\nconst cetHour = (now.getUTCHours() + cetOffset) % 24;\nconst dayOfWeek = now.getUTCDay();\nconst isWorkday = dayOfWeek >= 1 && dayOfWeek <= 5;\nconst isWorkHour = cetHour >= 9 && cetHour < 17;\nconst isWorkTime = isWorkday && isWorkHour;\n\nconst staticData = $getWorkflowStaticData('global');\nconst lastFetchTimestamp = staticData.lastFetchTimestamp || new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();\nstaticData.lastFetchTimestamp = now.toISOString();\n\nreturn [{\n  json: {\n    shouldProceed: true,\n    isWorkTime,\n    cetHour,\n    dayOfWeek,\n    lastFetchTimestamp\n  }\n}];\n"
       },
       "id": "6094423d-7bbe-4756-9f92-198ef74df7fd",
       "name": "Check Work Hours (CET)",
@@ -1339,6 +1339,26 @@
         "language": "javaScript",
         "jsCode": "\nconst taskData = $json;\nconst description = taskData.description || '';\nconst summary = taskData.summary || '';\nconst requesterEmail = (taskData.requester_email || '').toLowerCase();\n\n// SEED_CACHE maps lowercase aliases (names, nicknames, declensions, emails)\n// to Jira accountIds so the AI can @mention your teammates in issue descriptions.\n// START EMPTY. Populate once you discover teammate accountIds via:\n//   curl -u EMAIL:API_TOKEN \"https://{{JIRA_DOMAIN}}/rest/api/3/user/search?query=NAME\"\n// Shape: { 'lowercase alias': { accountId: '...', displayName: '...', email: '...' } }\nconst SEED_CACHE = {};\n\nconst staticCache = $getWorkflowStaticData('global').jiraUserCache || {};\nconst cache = { ...SEED_CACHE, ...staticCache };\n\nlet reporterAccountId = null;\nif (requesterEmail && !requesterEmail.includes('{{USER_HANDLE}}')) {\n  const m = cache[requesterEmail];\n  if (m && m.email === requesterEmail) reporterAccountId = m.accountId;\n}\n\nfunction buildAdfContent(text) {\n  if (!text) return [{ type: 'text', text: '' }];\n  const content = [];\n  let buf = '';\n  const tokens = text.split(/(\\s+|[.,;:!?])/);\n  for (const tok of tokens) {\n    const lookupKey = tok.replace(/[.,;:!?]/g, '').toLowerCase();\n    const person = cache[lookupKey];\n    if (person && tok.length > 1 && /[a-zA-Z\u00c0-\u017e]/.test(tok)) {\n      if (buf) { content.push({ type: 'text', text: buf }); buf = ''; }\n      content.push({ type: 'mention', attrs: { id: person.accountId, text: '@' + person.displayName } });\n    } else {\n      buf += tok;\n    }\n  }\n  if (buf) content.push({ type: 'text', text: buf });\n  return content.length ? content : [{ type: 'text', text: text }];\n}\n\nconst adfContent = buildAdfContent(description);\n\nconst fields = {\n  summary: taskData.summary,\n  project: { id: '{{JIRA_PROJECT_ID}}' },\n  issuetype: { id: '{{JIRA_ISSUETYPE_ID}}' },\n  assignee: { accountId: '{{ASSIGNEE_ACCOUNT_ID}}' },\n  description: {\n    type: 'doc',\n    version: 1,\n    content: [{ type: 'paragraph', content: adfContent }]\n  },\n  {{CUSTOMFIELD_EFFORT_TIER}}: { id: taskData.effort_tier_id },\n  {{CUSTOMFIELD_ETA_HOURS}}: taskData.eta_hours,\n  {{CUSTOMFIELD_SOURCE_CHANNEL}}: { id: taskData.source_channel_id },\n  {{CUSTOMFIELD_URGENCY}}: { id: taskData.urgency_id },\n  {{CUSTOMFIELD_AI_CONFIDENCE}}: { id: taskData.confidence_id },\n  {{CUSTOMFIELD_LAST_AI_UPDATE}}: new Date().toISOString(),\n  {{CUSTOMFIELD_CATEGORY}}: { id: taskData.category_id }\n};\n\nif (reporterAccountId) {\n  fields.reporter = { accountId: reporterAccountId };\n}\n\nreturn {\n  json: {\n    _jiraPayload: { fields },\n    _reporter_set: reporterAccountId || null,\n    _mentionsCount: adfContent.filter(c => c.type === 'mention').length,\n    summary: taskData.summary,\n    description: taskData.description,\n    effort_tier: taskData.effort_tier,\n    eta_hours: taskData.eta_hours,\n    urgency: taskData.urgency,\n    category: taskData.category,\n    confidence: taskData.confidence,\n    source_channel: taskData.source_channel,\n    requester_email: taskData.requester_email\n  }\n};\n"
       }
+    },
+    {
+      "id": "offhours-trigger-01",
+      "name": "Off-Hours Trigger (4h)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -4384,
+        -480
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 1,5,9,13,17,21 * * *"
+            }
+          ]
+        }
+      }
     }
   ],
   "connections": {
@@ -1819,7 +1839,18 @@
         ]
       ]
     },
-    "Signal Collector (15min work / 4h off)": {
+    "Signal Collector (work hours)": {
+      "main": [
+        [
+          {
+            "node": "Check Work Hours (CET)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Off-Hours Trigger (4h)": {
       "main": [
         [
           {
