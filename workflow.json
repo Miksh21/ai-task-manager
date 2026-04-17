@@ -1,0 +1,1839 @@
+{
+  "name": "AI Task Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes"
+            }
+          ]
+        }
+      },
+      "id": "a2059903-e0f5-4df5-9275-ee8de0ba864a",
+      "name": "Signal Collector (5min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -4384,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst now = new Date();\nconst cetOffset = 1;\nconst cetHour = (now.getUTCHours() + cetOffset) % 24;\nconst dayOfWeek = now.getUTCDay();\n\nconst isWorkday = dayOfWeek >= 1 && dayOfWeek <= 5;\nconst isWorkHour = cetHour >= 9 && cetHour < 17;\nconst isWorkTime = isWorkday && isWorkHour;\n\nconst staticData = $getWorkflowStaticData('global');\n\n// Signals are ALWAYS ingested \u2014 work hours only affect calendar blocking downstream\nconst lastFetchTimestamp = staticData.lastFetchTimestamp || new Date(Date.now() - 60 * 60 * 1000).toISOString();\nstaticData.lastFetchTimestamp = now.toISOString();\n\nreturn [{\n  json: {\n    shouldProceed: true,\n    isWorkTime,\n    cetHour,\n    dayOfWeek,\n    lastFetchTimestamp\n  }\n}];\n"
+      },
+      "id": "6094423d-7bbe-4756-9f92-198ef74df7fd",
+      "name": "Check Work Hours (CET)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -4160,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.shouldProceed }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "id": "condition-1776367324330-0i5fkgw0e"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "47da7644-80ad-4925-9521-561779613b28",
+      "name": "Should Proceed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -3936,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://graph.microsoft.com/v1.0/me/messages?$filter=receivedDateTime ge {{ $json.lastFetchTimestamp }}&$top=50&$orderby=receivedDateTime asc&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,hasAttachments,isRead,conversationId",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "7795dab1-623e-4096-97e2-9046801b95a3",
+      "name": "Fetch Unread Emails (MS Graph)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -3712,
+        -512
+      ],
+      "credentials": {
+        "microsoftExcelOAuth2Api": {
+          "id": "",
+          "name": "{{USER_EMAIL}} - M365 account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst response = $input.first().json;\nconst emails = response.value || [];\n\nif (emails.length === 0) {\n  return [{ json: { _empty: true } }];\n}\n\nreturn emails.map(email => ({\n  json: {\n    id: email.id,\n    subject: email.subject || '',\n    from: email.from?.emailAddress?.address || '',\n    fromName: email.from?.emailAddress?.name || '',\n    toRecipients: (email.toRecipients || []).map(r => r.emailAddress?.address).join(', '),\n    ccRecipients: (email.ccRecipients || []).map(r => r.emailAddress?.address).join(', '),\n    receivedDateTime: email.receivedDateTime,\n    bodyContent: (email.body?.content || '').substring(0, 3000),\n    hasAttachments: email.hasAttachments || false,\n    conversationId: email.conversationId || '',\n    source_channel: 'Email'\n  }\n}));\n"
+      },
+      "id": "bde61c9b-db9b-4708-b0e6-0af4d163c132",
+      "name": "Extract Email Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -3488,
+        -512
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              },
+              "id": "condition-1776431071757-y0xgl5bpr"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8ea34c33-fd9f-48ff-9a4d-255f5ce0ea9b",
+      "name": "Has Emails?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -3040,
+        -416
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Conversation Grouper\n// Groups emails by conversationId and Teams messages by chatId\n// Messages within 30 min of each other in the same thread = one group\n// Produces one signal per conversation thread\n\nconst items = $input.all();\nconst THIRTY_MIN_MS = 30 * 60 * 1000;\nconst USER_EMAIL = '{{USER_EMAIL}}';\nconst USER_ALIASES = ['{{USER_EMAIL}}', '{{USER_EMAIL_ALIAS}}'];\nconst RESOLVED_PATTERNS = /\\b(done|sorted|ok|d\u00edky|thanks|dekuji|d\u011bkuji|hotovo|ready|fixed|vy\u0159e\u0161eno)\\b/i;\n\n// --- Step 1: Assign a grouping key to each message ---\nconst messages = items.map(item => {\n  const json = item.json;\n  const source = (json.source_channel || 'Email').toLowerCase();\n\n  let groupKey;\n  if (source === 'teams') {\n    groupKey = json.chatId || json.chat_id || json.id;\n  } else {\n    // Email: use conversationId from MS Graph, fall back to subject threading\n    groupKey = json.conversationId || json.conversation_id || json.subject || json.id;\n  }\n\n  const timestamp = json.receivedDateTime || json.createdDateTime || json.sentDateTime || new Date().toISOString();\n\n  return {\n    groupKey,\n    timestamp: new Date(timestamp).getTime(),\n    isoTime: timestamp,\n    senderEmail: (json.from || '').toLowerCase(),\n    senderName: json.fromName || json.from || 'Unknown',\n    subject: json.subject || '',\n    body: json.bodyContent || json.body || '',\n    id: json.id,\n    source_channel: json.source_channel || 'Email',\n    hasAttachments: json.hasAttachments || false,\n    toRecipients: json.toRecipients || '',\n    ccRecipients: json.ccRecipients || '',\n    raw: json\n  };\n});\n\n// --- Step 2: Group by key ---\nconst groups = {};\nfor (const msg of messages) {\n  if (!groups[msg.groupKey]) {\n    groups[msg.groupKey] = [];\n  }\n  groups[msg.groupKey].push(msg);\n}\n\n// --- Step 3: Sub-group by 30-min window ---\nfunction splitByTimeWindow(msgs) {\n  if (msgs.length <= 1) return [msgs];\n  msgs.sort((a, b) => a.timestamp - b.timestamp);\n  const subGroups = [[msgs[0]]];\n  for (let i = 1; i < msgs.length; i++) {\n    const lastGroup = subGroups[subGroups.length - 1];\n    const lastMsg = lastGroup[lastGroup.length - 1];\n    if (msgs[i].timestamp - lastMsg.timestamp <= THIRTY_MIN_MS) {\n      lastGroup.push(msgs[i]);\n    } else {\n      subGroups.push([msgs[i]]);\n    }\n  }\n  return subGroups;\n}\n\nconst results = [];\n\nfor (const [key, msgs] of Object.entries(groups)) {\n  const subGroups = splitByTimeWindow(msgs);\n\n  for (const group of subGroups) {\n    group.sort((a, b) => a.timestamp - b.timestamp);\n\n    const isThread = group.length > 1;\n    const sourceChannel = group[0].source_channel;\n    const isTeams = sourceChannel.toLowerCase() === 'teams';\n\n    // Build participants list (unique)\n    const participantSet = new Set();\n    for (const m of group) {\n      if (m.senderEmail) participantSet.add(m.senderEmail);\n      if (m.toRecipients) {\n        m.toRecipients.split(',').map(e => e.trim().toLowerCase()).filter(Boolean).forEach(e => participantSet.add(e));\n      }\n    }\n    const participants = [...participantSet];\n\n    // Check if user replied\n    const userReplied = group.some(m =>\n      USER_ALIASES.some(alias => m.senderEmail.includes(alias))\n    );\n\n    // Build full_thread text\n    const fullThread = group.map(m => {\n      const time = new Date(m.timestamp);\n      const hh = String(time.getUTCHours()).padStart(2, '0');\n      const mm = String(time.getUTCMinutes()).padStart(2, '0');\n      const cleanBody = (m.body || '').replace(/<[^>]*>/g, '').replace(/\\s+/g, ' ').trim().substring(0, 500);\n      return `[${hh}:${mm} ${m.senderName}]: ${cleanBody}`;\n    }).join('\\n');\n\n    // Check if likely handled\n    let likelyHandled = false;\n    if (userReplied) {\n      const lastMsg = group[group.length - 1];\n      const lastIsFromUser = USER_ALIASES.some(alias => lastMsg.senderEmail.includes(alias));\n      const lastBodyLower = (lastMsg.body || '').toLowerCase();\n      if (lastIsFromUser || RESOLVED_PATTERNS.test(lastBodyLower)) {\n        likelyHandled = true;\n      }\n    }\n\n    // Check attachments\n    const hasAttachments = group.some(m => m.hasAttachments);\n\n    // Collect all message IDs\n    const messageIds = group.map(m => m.id).filter(Boolean);\n\n    // Use conversationId or chatId as the key\n    const threadId = isTeams\n      ? (group[0].raw.chatId || group[0].raw.chat_id || key)\n      : (group[0].raw.conversationId || group[0].raw.conversation_id || key);\n\n    const signal = {\n      type: isThread ? 'thread' : 'single',\n      chat_id: isTeams ? threadId : undefined,\n      conversation_id: isTeams ? undefined : threadId,\n      message_count: group.length,\n      participants,\n      user_replied: userReplied,\n      first_message_time: group[0].isoTime,\n      last_message_time: group[group.length - 1].isoTime,\n      subject: group[0].subject,\n      full_thread: fullThread,\n      source_channel: sourceChannel,\n      has_attachments: hasAttachments,\n      message_ids: messageIds,\n      likely_handled: likelyHandled,\n      // Pass through fields needed by downstream nodes\n      id: messageIds[0] || group[0].id,\n      from: group[0].senderEmail,\n      fromName: group[0].senderName,\n      bodyContent: fullThread,\n      hasAttachments: hasAttachments,\n      receivedDateTime: group[group.length - 1].isoTime,\n      toRecipients: group[0].toRecipients,\n      ccRecipients: group[0].ccRecipients || ''\n    };\n\n    results.push({ json: signal });\n  }\n}\n\n// If no messages came in, pass through empty\nif (results.length === 0) {\n  return [{ json: { _empty: true } }];\n}\n\nreturn results;\n"
+      },
+      "id": "73744cf1-bbed-4a9e-b639-259e085ff971",
+      "name": "Conversation Grouper",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2752,
+        -512
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "\nconst subject = ($json.subject || '').trim();\nconst from = ($json.from || '').toLowerCase();\nconst body = ($json.bodyContent || '');\n\nlet noiseReason = '';\n\nif (subject.startsWith('Automatic reply') || subject.startsWith('Automatick\u00e1 odpov\u011b\u010f')) {\n  noiseReason = 'auto_reply';\n}\nelse if (subject.startsWith('Accepted:') || subject.startsWith('Declined:') || subject.startsWith('Tentative:')) {\n  noiseReason = 'calendar_response';\n}\nelse if (subject.includes('Out of Office') || subject.includes('Mimo kancel\u00e1\u0159')) {\n  noiseReason = 'out_of_office';\n}\nelse if (from.includes('noreply@') || from.includes('no-reply@')) {\n  noiseReason = 'noreply_sender';\n}\nelse if (from.includes('newsletter') || from.includes('marketing@')) {\n  noiseReason = 'newsletter';\n}\nelse if (from.includes('jira@') && !body.includes('commented') && !body.includes('mentioned')) {\n  noiseReason = 'jira_status_update';\n}\n\nreturn { json: { ...$json, isNoise: noiseReason !== '', noiseReason } };\n"
+      },
+      "id": "3863b2a5-aa2a-4b2e-84cc-0f1c0919d6dc",
+      "name": "Tier 1: Noise Filter (Rules)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2464,
+        -512
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.isNoise }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "id": "condition-1776367324330-m8vboshro"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6eae6fc0-0717-4fd7-ac8e-f4b5c11c8c39",
+      "name": "Noise or Signal?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -2240,
+        -512
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{SIGNAL_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), source_channel: $json.source_channel || \"Email\", sender: $json.from, subject: $json.subject, tier_processed: \"Tier1\", decision: \"NOISE\", noise_reason: $json.noiseReason, ai_model_used: \"none\", processing_time_ms: \"0\", estimated_cost_usd: \"0\", has_attachment: String($json.hasAttachments || false), jira_key: \"\" }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "bebb04c3-95d3-47ab-8cb1-1a7dc8b54f31",
+      "name": "Log Noise to signal_log",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -1904,
+        -512
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Analyze this signal and extract ALL actionable tasks (one signal may contain multiple).\n\n--- SIGNAL ---\nSource: {{ $json.source_channel }}\nFrom: {{ $json.from }}\nSubject: {{ $json.subject }}\nContent: {{ $json.bodyContent }}\n--- END ---\n\nTODAY: {{TODAY_DATE}}. The user works fast with AI \u2014 tasks finish FAST.\n\nSTEP 1 \u2014 Source-aware defaults:\n- VOICENOTE \u2192 the user's own recording, CREATE/UPDATE per task\n- JIRA trigger / sender jira@{{JIRA_DOMAIN}} \u2192 UPDATE matched ticket\n- Internal email (@{{COMPANY_DOMAIN}}) \u2192 CREATE/UPDATE\n- External email \u2192 SKIP unless a key client is mentioned ({{KEY_CLIENTS}})\n- Teams DM \u2192 CREATE/UPDATE\n\nSTEP 2 \u2014 SPLIT signals containing multiple distinct asks into separate tasks.\nExample: 'Update forecast AND document CRM pricing change' \u2192 TWO tasks:\n  1. Update forecast\n  2. Document CRM pricing change\nRule: if tasks belong to DIFFERENT workstreams (different systems, different goals, different categories), split them.\nRule: if the signal is about ONE topic with multiple steps, keep as ONE task.\n\nSTEP 3 \u2014 For EACH extracted task, use the Search Jira OPS tool FIRST to find matching existing tickets.\nJQL examples:\n  project = OPS AND summary ~ \"forecast\" ORDER BY updated DESC\n  project = OPS AND summary ~ \"pricing\" ORDER BY updated DESC\n  project = OPS AND (summary ~ \"CLIENT_NAME\" OR description ~ \"CLIENT_NAME\") ORDER BY updated DESC\nSearch by KEY CONCEPTS (topic/system/client name), not full task description.\nMATCH CRITERIA: If an existing OPS ticket clearly covers the SAME underlying work, set decision=update and matched_jira_key=OPS-XX.\nThis is the core de-duplication behavior \u2014 multiple people mentioning the same work should enrich ONE ticket, not spawn duplicates.\n\nSTEP 4 \u2014 Decide per task:\n- CREATE: new work, no OPS ticket found on this topic\n- UPDATE: existing OPS ticket covers this work (matched_jira_key required) \u2014 the comment added will include new context from this signal\n- SKIP: not actionable / duplicate / informational\n\nSTEP 5 \u2014 Write each task in ENGLISH (translate Czech naturally). Summary: specific action verb + object, max 80 chars.\n\nSTEP 6 \u2014 Classify each task:\n- Effort: 1-Trivial (<15min) \u2022 2-Light (15-45min) \u2022 3-Medium (45min-1.5h) \u2022 4-Heavy (1.5-3h) \u2022 5-Project (3h+)\n- Category: Processes / Reporting / Discipline / Non-RevOps\n- Urgency: Normal (default) / High (this week cues) / Urgent (today/ASAP cues)\n- Confidence: High / Medium / Low\n- Deadline YYYY-MM-DD: Urgent=today, High=+3 days, Normal=+7 days. Parse explicit deadlines from natural language in the user's language(s).\n\n--- OUTPUT FORMAT ---\nReturn a JSON object with a 'tasks' array. Each element is one task. NO markdown fences, NO prose.\n\n{\"tasks\": [\n  {\"decision\": \"create|update|skip\", \"skip_reason\": \"\", \"matched_jira_key\": \"\", \"summary\": \"\", \"description\": \"\", \"effort_tier\": 1-5, \"eta_hours\": 0.25-4, \"category\": \"Processes|Reporting|Discipline|Non-RevOps\", \"urgency\": \"Normal|High|Urgent\", \"confidence\": \"High|Medium|Low\", \"deadline\": \"YYYY-MM-DD\", \"source_channel\": \"Email|Teams|Jira|Voicenote|Confluence\", \"requester_email\": \"\"}\n]}\n\nSingle-task signal \u2192 tasks array with 1 element.\nMulti-task signal \u2192 tasks array with 2+ elements.\nAll-skip signal \u2192 tasks array with 1 element having decision=skip.",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are the AI Task Manager for {{USER_NAME}} at {{COMPANY_NAME}}.\n\n{{COMPANY_CONTEXT}}\n\nCore behaviors:\n1. SPLIT multi-task signals \u2014 one email mentioning 2 distinct asks = 2 task entries\n2. SEARCH Jira OPS before every decision \u2014 dedupe by matching existing tickets\n3. PREFER UPDATE over CREATE when an existing ticket covers the work (context from multiple people converges on one ticket)\n4. ENGLISH output only (translate other languages naturally)\n5. Tier 2-3 default (the user works fast with AI); tier 4-5 rare\n6. One block per day max, within working hours in {{TIMEZONE}}\n\nReturn: {\"tasks\": [...]} with ALL 13 fields on each task.\nNo markdown, no prose, lowercase decision values.\n\nKey people: {{TEAM_MEMBERS}}\nClients / key accounts: {{KEY_CLIENTS}}",
+          "maxIterations": 5
+        }
+      },
+      "id": "837e6b65-958a-46fe-9936-9cabb93576cf",
+      "name": "Tier 2: AI Task Analyzer",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        -1968,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "id",
+          "value": "gpt-4o-mini"
+        },
+        "builtInTools": {},
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "id": "65ce7d2e-775a-4b93-b996-130f898ab7ea",
+      "name": "GPT-4o-mini (Agent)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        -2016,
+        208
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "",
+          "name": "OpenAI (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://{{JIRA_DOMAIN}}/rest/api/3/search/jql",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "jql",
+              "value": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('jql_query', 'JQL query to search issues in OPS project. Always include project = OPS. Example: project = OPS AND summary ~ \"reporting\" ORDER BY updated DESC') }}"
+            },
+            {
+              "name": "maxResults",
+              "value": "10"
+            },
+            {
+              "name": "fields",
+              "value": "key,summary,status,{{CUSTOMFIELD_EFFORT_TIER}},{{CUSTOMFIELD_URGENCY}},{{CUSTOMFIELD_CATEGORY}},updated"
+            }
+          ]
+        },
+        "options": {},
+        "optimizeResponse": true,
+        "dataField": "issues",
+        "fieldsToInclude": "selected",
+        "fields": "key,fields.summary,fields.status.name,fields.{{CUSTOMFIELD_EFFORT_TIER}},fields.{{CUSTOMFIELD_URGENCY}},fields.{{CUSTOMFIELD_CATEGORY}},fields.updated"
+      },
+      "id": "8255e48f-140c-4ffa-8072-98972b50eb4e",
+      "name": "Search Jira OPS",
+      "type": "n8n-nodes-base.httpRequestTool",
+      "typeVersion": 4.4,
+      "position": [
+        -1888,
+        208
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "",
+          "name": "Jira Cloud (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "fromJson",
+        "jsonSchemaExample": "{\"tasks\": [{\"decision\": \"create\", \"skip_reason\": \"\", \"matched_jira_key\": \"\", \"summary\": \"\", \"description\": \"\", \"effort_tier\": 2, \"eta_hours\": 0.5, \"category\": \"Processes\", \"urgency\": \"Normal\", \"confidence\": \"High\", \"deadline\": \"2026-04-20\", \"source_channel\": \"Email\", \"requester_email\": \"\"}]}",
+        "autoFix": false
+      },
+      "id": "49d8e700-a52b-4fe9-b657-f2036d5a6d24",
+      "name": "Task Decision Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        -1760,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ ($json.decision || '').toString().toLowerCase() }}",
+                    "rightValue": "create",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "output": 0,
+              "renameOutput": true,
+              "outputKey": "Create"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ ($json.decision || '').toString().toLowerCase() }}",
+                    "rightValue": "update",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "output": 1,
+              "renameOutput": true,
+              "outputKey": "Update"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ ($json.decision || '').toString().toLowerCase() }}",
+                    "rightValue": "skip",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "output": 2,
+              "renameOutput": true,
+              "outputKey": "Skip"
+            }
+          ]
+        }
+      },
+      "id": "196d3390-3ce2-41b2-a7d9-a9d9ae7d2a2a",
+      "name": "Route Decision",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        -1552,
+        -48
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "\n// Each incoming item is already a flat task object (post Split Tasks node)\nconst output = $json.output || $json;\n\nconst effortMap = { 1: '{{OPT_EFFORT_TIER_1}}', 2: '{{OPT_EFFORT_TIER_2}}', 3: '{{OPT_EFFORT_TIER_3}}', 4: '{{OPT_EFFORT_TIER_4}}', 5: '{{OPT_EFFORT_TIER_5}}' };\nconst urgencyMap = { 'Normal': '{{OPT_URGENCY_NORMAL}}', 'High': '{{OPT_URGENCY_HIGH}}', 'Urgent': '{{OPT_URGENCY_URGENT}}' };\nconst confidenceMap = { 'High': '{{OPT_CONFIDENCE_HIGH}}', 'Medium': '{{OPT_CONFIDENCE_MEDIUM}}', 'Low': '{{OPT_CONFIDENCE_LOW}}' };\nconst categoryMap = { 'Processes': '{{OPT_CATEGORY_PROCESSES}}', 'Reporting': '{{OPT_CATEGORY_REPORTING}}', 'Discipline': '{{OPT_CATEGORY_DISCIPLINE}}', 'Non-RevOps': '{{OPT_CATEGORY_NON_REVOPS}}' };\nconst sourceMap = { 'Teams': '{{OPT_SOURCE_TEAMS}}', 'Email': '{{OPT_SOURCE_EMAIL}}', 'Confluence': '{{OPT_SOURCE_CONFLUENCE}}', 'Jira': '{{OPT_SOURCE_JIRA}}', 'Voicenote': '{{OPT_SOURCE_VOICENOTE}}' };\n\nconst decision = (output.decision || '').toString().toLowerCase();\nconst cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : '';\nconst category = cap(output.category);\nconst urgency = cap(output.urgency);\nconst confidence = cap(output.confidence);\n\nreturn {\n  json: {\n    summary: output.summary || '',\n    description: output.description || '',\n    effort_tier_id: effortMap[output.effort_tier] || '{{OPT_EFFORT_TIER_3}}',\n    eta_hours: output.eta_hours || 0,\n    source_channel_id: sourceMap[output.source_channel] || '{{OPT_SOURCE_EMAIL}}',\n    urgency_id: urgencyMap[urgency] || '{{OPT_URGENCY_NORMAL}}',\n    confidence_id: confidenceMap[confidence] || '{{OPT_CONFIDENCE_MEDIUM}}',\n    category_id: categoryMap[category] || '{{OPT_CATEGORY_PROCESSES}}',\n    deadline: output.deadline || '',\n    requester_email: output.requester_email || '',\n    decision: decision,\n    matched_jira_key: output.matched_jira_key || '',\n    skip_reason: output.skip_reason || '',\n    effort_tier: output.effort_tier,\n    category: category,\n    urgency: urgency,\n    confidence: confidence,\n    source_channel: output.source_channel\n  }\n};\n"
+      },
+      "id": "5a5d0285-cd4e-4634-907d-b1d568016edf",
+      "name": "Map Fields for Create",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1328,
+        -224
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://{{JIRA_DOMAIN}}/rest/api/3/issue",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json._jiraPayload) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": false,
+              "neverError": false,
+              "responseFormat": "autodetect"
+            }
+          }
+        }
+      },
+      "id": "db2ed9ba-b45f-48dd-8101-bbded7eafb4c",
+      "name": "Create Jira Issue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -1104,
+        -224
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "",
+          "name": "Jira Cloud (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{TASK_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), jira_key: $json.key || \"\", action: \"created\", summary: $(\"Map Fields for Create\").item.json.summary, effort_tier: String($(\"Map Fields for Create\").item.json.effort_tier), eta_hours: String($(\"Map Fields for Create\").item.json.eta_hours), urgency: $(\"Map Fields for Create\").item.json.urgency, category: $(\"Map Fields for Create\").item.json.category, ai_confidence: $(\"Map Fields for Create\").item.json.confidence, matched_existing: \"false\", source_channel: $(\"Map Fields for Create\").item.json.source_channel, requester: $(\"Map Fields for Create\").item.json.requester_email, ai_model_used: \"gpt-4o-mini\" }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "e78237a8-efbd-4764-827b-c04ff7ba57d2",
+      "name": "Log Created Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -880,
+        -224
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://graph.microsoft.com/v1.0/me/calendarView?startDateTime={{ encodeURIComponent($now.toISO()) }}&endDateTime={{ encodeURIComponent($now.plus({ weeks: 2 }).toISO()) }}&$top=100&$select=id,subject,start,end,isAllDay,showAs",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "sendQuery": false,
+        "sendHeaders": false,
+        "sendBody": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": false,
+              "neverError": true,
+              "responseFormat": "autodetect"
+            }
+          }
+        }
+      },
+      "id": "d54bd4a0-42ec-4883-a1af-8b2a34187cbb",
+      "name": "Get Calendar (Next 2 Weeks)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -656,
+        -224
+      ],
+      "credentials": {
+        "microsoftExcelOAuth2Api": {
+          "id": "",
+          "name": "{{USER_EMAIL}} - M365 account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\n// Find free calendar slots respecting ALL existing meetings (including tentative, OOF, focus days)\n// Only genuine whitespace gets used.\n\nconst calendarData = $input.first().json;\nconst events = (calendarData.value && Array.isArray(calendarData.value)) ? calendarData.value : [];\nconst jiraKey = $('Create Jira Issue').first().json.key || 'OPS-??';\nconst taskData = $('Map Fields for Create').first().json;\nconst summary = taskData.summary || 'Task';\nconst effortTier = taskData.effort_tier || 3;\n\nconst tierHours = { 1: 0.25, 2: 0.5, 3: 1, 4: 2, 5: 4 };\nconst totalHours = tierHours[effortTier] || 1;\n\nconst maxBlockHours = 1;\nconst blockSizeMs = Math.min(totalHours, maxBlockHours) * 60 * 60 * 1000;\nconst numBlocks = Math.ceil(totalHours / maxBlockHours);\nconst bufferMs = 15 * 60 * 1000; // 15-min buffer around every existing meeting\n\nconst WORK_START = 9;\nconst WORK_END = 17;\nconst TZ = '{{TIMEZONE}}';\n\n// Parse event start/end handling both timed (dateTime) and all-day (date) formats\nfunction parseEventTime(timeObj) {\n  if (!timeObj) return null;\n  // Timed events: { dateTime: '2026-04-20T08:00:00.0000000', timeZone: 'UTC' }\n  if (timeObj.dateTime) {\n    const tz = timeObj.timeZone || 'UTC';\n    const iso = timeObj.dateTime.replace(/\\.\\d+$/, '');\n    try {\n      const dt = DateTime.fromISO(iso, { zone: tz });\n      if (dt.isValid) return dt.toMillis();\n    } catch (e) {}\n    // Fallback: treat as Z\n    return new Date(timeObj.dateTime + (timeObj.dateTime.endsWith('Z') ? '' : 'Z')).getTime();\n  }\n  // All-day: { date: '2026-04-20' }\n  if (timeObj.date) {\n    return DateTime.fromISO(timeObj.date, { zone: TZ }).toMillis();\n  }\n  return null;\n}\n\n// Build busy periods from ALL non-free events (timed + all-day)\nconst busyPeriods = [];\nfor (const e of events) {\n  if (e.showAs === 'free') continue; // explicitly marked free = skip\n  const startMs = parseEventTime(e.start);\n  const endMs = parseEventTime(e.end);\n  if (startMs === null || endMs === null || isNaN(startMs) || isNaN(endMs)) continue;\n  busyPeriods.push({ start: startMs, end: endMs, subject: e.subject || '', status: e.showAs || 'busy' });\n}\nbusyPeriods.sort((a, b) => a.start - b.start);\n\nfunction isFree(start, end) {\n  for (const b of busyPeriods) {\n    // Overlap check with 15-min buffer on both sides\n    if (start < b.end + bufferMs && end + bufferMs > b.start) {\n      return false;\n    }\n  }\n  return true;\n}\n\nconst blocks = [];\nlet found = 0;\n\n// Walk through days starting tomorrow\nfor (let day = 1; day <= 14 && found < numBlocks; day++) {\n  const dayStart = DateTime.now().setZone(TZ).plus({ days: day }).set({ hour: WORK_START, minute: 0, second: 0, millisecond: 0 });\n  if (dayStart.weekday >= 6) continue; // skip Sat/Sun\n\n  // Try 30-min increments from 9:00 to (17:00 - blockSize)\n  for (let mins = 0; mins < (WORK_END - WORK_START) * 60 && found < numBlocks; mins += 30) {\n    const slotStart = dayStart.plus({ minutes: mins });\n    const slotEnd = slotStart.plus({ milliseconds: blockSizeMs });\n\n    // Must fit entirely within 9-17 Prague\n    const endHour = slotEnd.hour + slotEnd.minute / 60;\n    if (endHour > WORK_END + 0.001) break;\n\n    if (isFree(slotStart.toMillis(), slotEnd.toMillis())) {\n      blocks.push({\n        blockNumber: found + 1,\n        totalBlocks: numBlocks,\n        jiraKey,\n        summary,\n        effortTier,\n        startDateTime: slotStart.toUTC().toISO(),\n        endDateTime: slotEnd.toUTC().toISO(),\n        title: numBlocks > 1\n          ? '[' + jiraKey + '] ' + summary + ' [' + (found + 1) + '/' + numBlocks + ']'\n          : '[' + jiraKey + '] ' + summary\n      });\n      busyPeriods.push({ start: slotStart.toMillis(), end: slotEnd.toMillis(), subject: 'self-placed', status: 'busy' });\n      busyPeriods.sort((a, b) => a.start - b.start);\n      found++;\n      break; // next day\n    }\n  }\n}\n\nif (blocks.length === 0) {\n  return [{ json: { _noSlots: true, jiraKey, reason: 'No free slot found in next 14 working days within 9-17 Prague' } }];\n}\n\nreturn blocks.map(b => ({ json: b }));\n"
+      },
+      "id": "a706aea2-0493-4be5-85cc-475346d54b19",
+      "name": "Find Free Slots for Task",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -432,
+        -224
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.startDateTime }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              },
+              "id": "condition-1776431071757-0k2vfge09"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7b195506-c5dc-4e0a-99ea-59c50fc4b75b",
+      "name": "Found Free Slots?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -208,
+        -224
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.microsoft.com/v1.0/me/events",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ subject: $json.title, body: { contentType: \"HTML\", content: \"<p>Auto-scheduled by AI Task Manager</p><p>Jira: <a href=\\\"https://{{JIRA_DOMAIN}}/browse/\" + $json.jiraKey + \"\\\">\" + $json.jiraKey + \"</a></p><p>Effort: Tier \" + $json.effortTier + \" | Block \" + $json.blockNumber + \" of \" + $json.totalBlocks + \"</p>\" }, start: { dateTime: $json.startDateTime, timeZone: \"{{TIMEZONE}}\" }, end: { dateTime: $json.endDateTime, timeZone: \"{{TIMEZONE}}\" }, showAs: \"busy\", categories: [\"AI Task Manager\"] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "70de429d-4b1a-4520-9a96-6cbc95f2be89",
+      "name": "Create Calendar Block",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        16,
+        -368
+      ],
+      "credentials": {
+        "microsoftExcelOAuth2Api": {
+          "id": "",
+          "name": "{{USER_EMAIL}} - M365 account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{CALENDAR_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), jira_key: $json.jiraKey || $(\"Find Free Slots for Task\").item.json.jiraKey || \"\", event_id: $json.id || \"\", action: \"created\", original_slot: $(\"Find Free Slots for Task\").item.json.startDateTime + \" - \" + $(\"Find Free Slots for Task\").item.json.endDateTime, new_slot: \"\", conflict_source: \"\", block_number: String($(\"Find Free Slots for Task\").item.json.blockNumber), effort_tier: String($(\"Find Free Slots for Task\").item.json.effortTier) }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "7a55f02d-67f1-4ee6-812b-9001dfc17ac5",
+      "name": "Log Calendar Block",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        240,
+        -368
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "7433b64c-4e47-4012-a86a-b4301c7803c4",
+      "name": "No Slots Available",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        16,
+        -176
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "\nconst output = $json.output || $json;\n\nconst urgencyMap = { 'Normal': '{{OPT_URGENCY_NORMAL}}', 'High': '{{OPT_URGENCY_HIGH}}', 'Urgent': '{{OPT_URGENCY_URGENT}}' };\nconst confidenceMap = { 'High': '{{OPT_CONFIDENCE_HIGH}}', 'Medium': '{{OPT_CONFIDENCE_MEDIUM}}', 'Low': '{{OPT_CONFIDENCE_LOW}}' };\n\nconst cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : '';\nconst urgency = cap(output.urgency);\nconst confidence = cap(output.confidence);\n\nreturn {\n  json: {\n    matched_jira_key: output.matched_jira_key,\n    summary: output.summary,\n    description: output.description,\n    urgency: urgency,\n    urgency_id: urgencyMap[urgency] || '{{OPT_URGENCY_NORMAL}}',\n    confidence: confidence,\n    confidence_id: confidenceMap[confidence] || '{{OPT_CONFIDENCE_MEDIUM}}',\n    source_channel: output.source_channel,\n    requester_email: output.requester_email || '',\n    effort_tier: output.effort_tier,\n    eta_hours: output.eta_hours,\n    category: output.category,\n    decision: 'update'\n  }\n};\n"
+      },
+      "id": "96928916-0355-4987-a44f-cf37fd0b119d",
+      "name": "Map Fields for Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1328,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issueComment",
+        "issueKey": {
+          "__rl": true,
+          "value": "={{ $json.matched_jira_key }}",
+          "mode": "expression"
+        },
+        "comment": "=AI Task Manager Update ({{ $now.toFormat(\"yyyy-MM-dd HH:mm\") }}):\n\n{{ $json.description }}\n\nSource: {{ $json.source_channel }} | From: {{ $json.requester_email }}",
+        "options": {}
+      },
+      "id": "79351b8c-617f-435b-9501-af8b46012fe4",
+      "name": "Add Comment to Jira Issue",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        -1104,
+        -32
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "",
+          "name": "Jira Cloud (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "update",
+        "jiraVersion": "cloud",
+        "issueKey": {
+          "__rl": true,
+          "value": "={{ $(\"Map Fields for Update\").item.json.matched_jira_key }}",
+          "mode": "expression"
+        },
+        "updateFields": {
+          "customFieldsUi": {
+            "customFieldsValues": [
+              {
+                "fieldId": {
+                  "__rl": true,
+                  "mode": "id",
+                  "value": "{{CUSTOMFIELD_URGENCY}}"
+                },
+                "fieldValue": "={{ JSON.stringify({ id: $(\"Map Fields for Update\").item.json.urgency_id }) }}"
+              },
+              {
+                "fieldId": {
+                  "__rl": true,
+                  "mode": "id",
+                  "value": "{{CUSTOMFIELD_LAST_AI_UPDATE}}"
+                },
+                "fieldValue": "={{ new Date().toISOString() }}"
+              }
+            ]
+          }
+        }
+      },
+      "id": "8dcf90ae-87fb-4d0b-89a5-281031c981b0",
+      "name": "Update Jira Urgency",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        -880,
+        -32
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "",
+          "name": "Jira Cloud (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{TASK_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), jira_key: $(\"Map Fields for Update\").item.json.matched_jira_key, action: \"updated\", summary: $(\"Map Fields for Update\").item.json.summary, effort_tier: String($(\"Map Fields for Update\").item.json.effort_tier), eta_hours: String($(\"Map Fields for Update\").item.json.eta_hours), urgency: $(\"Map Fields for Update\").item.json.urgency, category: $(\"Map Fields for Update\").item.json.category, ai_confidence: $(\"Map Fields for Update\").item.json.confidence, matched_existing: \"true\", source_channel: $(\"Map Fields for Update\").item.json.source_channel, requester: $(\"Map Fields for Update\").item.json.requester_email, ai_model_used: \"gpt-4o-mini\" }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "e182770f-5749-4f50-93de-fca4defedb3d",
+      "name": "Log Updated Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -656,
+        -32
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "\nconst output = $json.output || $json;\n\nreturn {\n  json: {\n    skip_reason: output.skip_reason || 'AI decided to skip',\n    source_channel: output.source_channel || 'Unknown',\n    summary: output.summary || ''\n  }\n};\n"
+      },
+      "id": "58cbcd8d-93e7-4b73-9c33-8ef4dbe07ff9",
+      "name": "Map Fields for Skip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1328,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{SIGNAL_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), source_channel: $json.source_channel, sender: \"\", subject: $json.summary, tier_processed: \"Tier2-AI\", decision: \"SKIP\", noise_reason: $json.skip_reason, ai_model_used: \"gpt-4o-mini\", processing_time_ms: \"0\", estimated_cost_usd: \"0.002\", has_attachment: \"false\", jira_key: \"\" }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "ac61dae2-1123-4c0c-b5b4-9c8a472c7f89",
+      "name": "Log Skipped Signal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -1104,
+        176
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "6fddc831-f2e3-4620-936b-a7a8318ba09c",
+      "name": "No Emails",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        -2752,
+        -320
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "3273af2f-6822-4561-b983-ce0963f0755a",
+      "name": "Skip - Not Time Yet",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        -3712,
+        -128
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "voicenote",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "c40db054-337e-4016-8bc4-6efb429f7e81",
+      "name": "Voicenote Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -3264,
+        80
+      ],
+      "webhookId": "9b08123a-e568-4be4-9eee-c09b608dbbc7"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"status\": \"received\", \"message\": \"Voicenote is being processed\"}",
+        "options": {}
+      },
+      "id": "1125a0db-16b4-4ce3-b48e-cc178fc5c73b",
+      "name": "Respond OK to Voicenote",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -3040,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "v1",
+              "name": "subject",
+              "value": "=Voicenote: {{ ($json.body && $json.body.body && $json.body.body.meeting_title) || ($json.body && $json.body.meeting_title) || $json.meeting_title || \"Untitled\" }}",
+              "type": "string"
+            },
+            {
+              "id": "v2",
+              "name": "bodyContent",
+              "value": "={{ (($json.body && $json.body.body && $json.body.body.transcript) || ($json.body && $json.body.transcript) || $json.transcript || \"\").substring(0, 3000) }}",
+              "type": "string"
+            },
+            {
+              "id": "v3",
+              "name": "from",
+              "value": "={{ (($json.body && $json.body.body && $json.body.body.participants) || ($json.body && $json.body.participants) || $json.participants || []).filter(p => p && !p.toLowerCase().includes('{{USER_HANDLE}}')).join(', ') || '{{USER_EMAIL}}' }}",
+              "type": "string"
+            },
+            {
+              "id": "v4",
+              "name": "source_channel",
+              "value": "Voicenote",
+              "type": "string"
+            },
+            {
+              "id": "v5",
+              "name": "duration",
+              "value": "={{ ($json.body && $json.body.body && $json.body.body.duration) || ($json.body && $json.body.duration) || $json.duration || 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "v6",
+              "name": "hasAttachments",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "v7",
+              "name": "id",
+              "value": "={{ \"voicenote_\" + Date.now() }}",
+              "type": "string"
+            },
+            {
+              "id": "v8",
+              "name": "isNoise",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "v9",
+              "name": "noiseReason",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "v10",
+              "name": "participants_list",
+              "value": "={{ JSON.stringify(($json.body && $json.body.body && $json.body.body.participants) || ($json.body && $json.body.participants) || $json.participants || []) }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "493845c0-a4f9-4b82-ad69-6ee51d6de1b7",
+      "name": "Prepare Voicenote Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -3040,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Is this voicenote relevant to the user's work at {{COMPANY_NAME}}?\n\nTranscript: {{ $json.bodyContent }}\n\n{{COMPANY_CONTEXT}}\nTeammates: {{TEAM_MEMBERS}}\nClients / key accounts: {{KEY_CLIENTS}}\n\nRELEVANT if: mentions any teammate/client, talks about work systems/reporting/campaigns/data, has work deadlines, describes tasks.\nIRRELEVANT only if: personal stuff, hobby, unrelated meetings.\n\nWhen unsure \u2192 relevant (better to analyze than drop).\n\nReturn: {\"is_relevant\": true|false, \"reason\": \"brief\"}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "{{COMPANY_NAME}} voicenote relevance classifier. Multilingual. Default to relevant."
+        }
+      },
+      "id": "befe7a0a-926d-4e83-b26d-5d09effeb2f0",
+      "name": "Company Relevance Check",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        -2816,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "builtInTools": {},
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "id": "897fa58b-51e2-4990-a634-151092b3883d",
+      "name": "GPT-4o-mini (Relevance)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        -2816,
+        208
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "",
+          "name": "OpenAI (rename me)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\"is_relevant\": true, \"reason\": \"Mentions a key client or teammate\"}"
+      },
+      "id": "0a540e93-8687-44c9-ba01-536ba562f79f",
+      "name": "Relevance Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        -2688,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.output.is_relevant }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "id": "condition-1776367324331-9sgjfpped"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "55d71912-8371-44ed-a995-aa51d6aff7ce",
+      "name": "Is Relevant to Company?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -2464,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "rv1",
+              "name": "id",
+              "value": "={{ $(\"Prepare Voicenote Data\").item.json.id }}",
+              "type": "string"
+            },
+            {
+              "id": "rv2",
+              "name": "subject",
+              "value": "={{ $(\"Prepare Voicenote Data\").item.json.subject }}",
+              "type": "string"
+            },
+            {
+              "id": "rv3",
+              "name": "bodyContent",
+              "value": "={{ $(\"Prepare Voicenote Data\").item.json.bodyContent }}",
+              "type": "string"
+            },
+            {
+              "id": "rv4",
+              "name": "from",
+              "value": "={{ $(\"Prepare Voicenote Data\").item.json.from }}",
+              "type": "string"
+            },
+            {
+              "id": "rv5",
+              "name": "source_channel",
+              "value": "Voicenote",
+              "type": "string"
+            },
+            {
+              "id": "rv6",
+              "name": "hasAttachments",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "rv7",
+              "name": "isNoise",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "rv8",
+              "name": "noiseReason",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7a05eb60-0951-45d4-ba96-45e8faca79c5",
+      "name": "Restore Voicenote Fields",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -2240,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/api/v1/data-tables/{{SIGNAL_LOG_TABLE_ID}}/rows",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ data: [{ timestamp: new Date().toISOString(), source_channel: \"Voicenote\", sender: $(\"Prepare Voicenote Data\").item.json.from, subject: $(\"Prepare Voicenote Data\").item.json.subject, tier_processed: \"Relevance\", decision: \"NOISE\", noise_reason: \"not_company_relevant\", ai_model_used: \"gpt-4o-mini\", processing_time_ms: \"0\", estimated_cost_usd: \"0.001\", has_attachment: \"false\", jira_key: \"\" }] }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "6e4cdee5-2c25-43e7-8239-d236ca3ee251",
+      "name": "Log Irrelevant Voicenote",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -2240,
+        176
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "events": [
+          "comment_created",
+          "jira:issue_updated"
+        ],
+        "additionalFields": {
+          "filter": "project = OPS"
+        }
+      },
+      "id": "b842e3ba-5976-4583-bb18-8a0a8f3a0851",
+      "name": "Jira OPS Trigger",
+      "type": "n8n-nodes-base.jiraTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -2464,
+        368
+      ],
+      "webhookId": "5f831de1-a01b-4a5c-9cf6-948c38555960",
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "",
+          "name": "Jira Cloud (rename me)"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "j1",
+              "name": "id",
+              "value": "={{ $json.issue?.key || \"jira_\" + Date.now() }}",
+              "type": "string"
+            },
+            {
+              "id": "j2",
+              "name": "subject",
+              "value": "={{ \"[\" + ($json.issue?.key || \"\") + \"] \" + ($json.issue?.fields?.summary || \"Jira Event\") }}",
+              "type": "string"
+            },
+            {
+              "id": "j3",
+              "name": "bodyContent",
+              "value": "={{ $json.comment?.body || $json.issue?.fields?.description || \"No content\" }}",
+              "type": "string"
+            },
+            {
+              "id": "j4",
+              "name": "from",
+              "value": "={{ $json.comment?.author?.emailAddress || $json.user?.emailAddress || \"jira@{{COMPANY_DOMAIN}}\" }}",
+              "type": "string"
+            },
+            {
+              "id": "j5",
+              "name": "source_channel",
+              "value": "Jira",
+              "type": "string"
+            },
+            {
+              "id": "j6",
+              "name": "hasAttachments",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "j7",
+              "name": "isNoise",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "j8",
+              "name": "noiseReason",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "j9",
+              "name": "jiraEvent",
+              "value": "={{ $json.webhookEvent }}",
+              "type": "string"
+            },
+            {
+              "id": "j10",
+              "name": "existingJiraKey",
+              "value": "={{ $json.issue?.key }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "d88e4b64-2cdc-493d-a2e0-fa1fe0f5c61e",
+      "name": "Prepare Jira Signal",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -2240,
+        368
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://graph.microsoft.com/v1.0/me/chats?$top=50&$orderby=lastUpdatedDateTime desc&$expand=lastMessagePreview",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "teams-fetch-01",
+      "name": "Fetch Teams Messages",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -3712,
+        -320
+      ],
+      "credentials": {
+        "microsoftExcelOAuth2Api": {
+          "id": "",
+          "name": "{{USER_EMAIL}} - M365 account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Extract Teams chat activity using /me/chats?$expand=lastMessagePreview\n// This endpoint WORKS with delegated auth (unlike getAllMessages which requires app-only)\n// Returns one item per chat with preview of the latest message\n\nconst JAN_USER_ID = '{{MS_USER_ID}}';\n\nconst response = $input.first().json;\n\n// Handle error response gracefully\nif (response.error) {\n  return [{ json: { _empty: true, _teams_error: response.error.message || 'Teams fetch failed' } }];\n}\n\nconst chats = response.value || [];\nif (chats.length === 0) {\n  return [{ json: { _empty: true } }];\n}\n\n// Get last fetch timestamp from previous node to filter recent activity\nlet lastFetch;\ntry {\n  lastFetch = new Date($('Check Work Hours (CET)').first().json.lastFetchTimestamp).getTime();\n} catch (e) {\n  lastFetch = Date.now() - 60 * 60 * 1000; // default 1h ago\n}\n\nconst filtered = chats.filter(c => {\n  // Skip chats updated before last fetch\n  const updated = c.lastUpdatedDateTime ? new Date(c.lastUpdatedDateTime).getTime() : 0;\n  if (updated < lastFetch) return false;\n  \n  // Skip if no last message preview\n  if (!c.lastMessagePreview) return false;\n  \n  // Skip if Jan sent the last message (he's the one responding, nothing to do)\n  const senderId = c.lastMessagePreview.from && c.lastMessagePreview.from.user && c.lastMessagePreview.from.user.id;\n  if (senderId === JAN_USER_ID) return false;\n  \n  // Skip system messages\n  if (c.lastMessagePreview.messageType && c.lastMessagePreview.messageType !== 'message') return false;\n  \n  return true;\n});\n\nif (filtered.length === 0) {\n  return [{ json: { _empty: true } }];\n}\n\nreturn filtered.map(c => {\n  const msg = c.lastMessagePreview || {};\n  const senderName = (msg.from && msg.from.user && msg.from.user.displayName) || 'Unknown';\n  const senderId = (msg.from && msg.from.user && msg.from.user.id) || '';\n  const bodyHtml = (msg.body && msg.body.content) || '';\n  const bodyText = bodyHtml.replace(/<[^>]*>/g, '').replace(/\\s+/g, ' ').trim();\n  const chatTopic = c.topic || ('Teams chat with ' + senderName);\n\n  return {\n    json: {\n      id: msg.id || c.id,\n      subject: '[Teams] ' + chatTopic,\n      from: senderId,\n      fromName: senderName,\n      toRecipients: '',\n      ccRecipients: '',\n      receivedDateTime: msg.createdDateTime || c.lastUpdatedDateTime,\n      bodyContent: bodyText.substring(0, 3000),\n      hasAttachments: false,\n      conversationId: c.id,\n      chatId: c.id,\n      source_channel: 'Teams'\n    }\n  };\n});\n"
+      },
+      "id": "teams-extract-01",
+      "name": "Extract Teams Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -3488,
+        -320
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "merge-signals-01",
+      "name": "Merge Signals",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -3264,
+        -416
+      ]
+    },
+    {
+      "id": "split-tasks-01",
+      "name": "Split Tasks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1960,
+        -40
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\n// Flatten { output: { tasks: [...] } } into individual task items.\n// Each task becomes its own workflow item so each can be create/update/skip independently.\n\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const root = item.json;\n  // Handle both wrapped (output.tasks) and unwrapped (tasks) forms\n  const tasks = (root.output && root.output.tasks) || root.tasks || [];\n  \n  if (!Array.isArray(tasks) || tasks.length === 0) {\n    // Fallback: treat the whole output as a single task\n    const single = root.output || root;\n    results.push({ json: single });\n    continue;\n  }\n  \n  for (const t of tasks) {\n    results.push({ json: t });\n  }\n}\n\nreturn results.length > 0 ? results : [{ json: { decision: 'skip', skip_reason: 'No tasks extracted' } }];\n"
+      }
+    },
+    {
+      "id": "build-adf-01",
+      "name": "Build ADF Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -960,
+        -224
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "\nconst taskData = $json;\nconst description = taskData.description || '';\nconst summary = taskData.summary || '';\nconst requesterEmail = (taskData.requester_email || '').toLowerCase();\n\n// SEED_CACHE maps lowercase aliases (names, nicknames, declensions, emails)\n// to Jira accountIds so the AI can @mention your teammates in issue descriptions.\n// START EMPTY. Populate once you discover teammate accountIds via:\n//   curl -u EMAIL:API_TOKEN \"https://{{JIRA_DOMAIN}}/rest/api/3/user/search?query=NAME\"\n// Shape: { 'lowercase alias': { accountId: '...', displayName: '...', email: '...' } }\nconst SEED_CACHE = {};\n\nconst staticCache = $getWorkflowStaticData('global').jiraUserCache || {};\nconst cache = { ...SEED_CACHE, ...staticCache };\n\nlet reporterAccountId = null;\nif (requesterEmail && !requesterEmail.includes('{{USER_HANDLE}}')) {\n  const m = cache[requesterEmail];\n  if (m && m.email === requesterEmail) reporterAccountId = m.accountId;\n}\n\nfunction buildAdfContent(text) {\n  if (!text) return [{ type: 'text', text: '' }];\n  const content = [];\n  let buf = '';\n  const tokens = text.split(/(\\s+|[.,;:!?])/);\n  for (const tok of tokens) {\n    const lookupKey = tok.replace(/[.,;:!?]/g, '').toLowerCase();\n    const person = cache[lookupKey];\n    if (person && tok.length > 1 && /[a-zA-Z\u00c0-\u017e]/.test(tok)) {\n      if (buf) { content.push({ type: 'text', text: buf }); buf = ''; }\n      content.push({ type: 'mention', attrs: { id: person.accountId, text: '@' + person.displayName } });\n    } else {\n      buf += tok;\n    }\n  }\n  if (buf) content.push({ type: 'text', text: buf });\n  return content.length ? content : [{ type: 'text', text: text }];\n}\n\nconst adfContent = buildAdfContent(description);\n\nconst fields = {\n  summary: taskData.summary,\n  project: { id: '{{JIRA_PROJECT_ID}}' },\n  issuetype: { id: '{{JIRA_ISSUETYPE_ID}}' },\n  assignee: { accountId: '{{ASSIGNEE_ACCOUNT_ID}}' },\n  description: {\n    type: 'doc',\n    version: 1,\n    content: [{ type: 'paragraph', content: adfContent }]\n  },\n  {{CUSTOMFIELD_EFFORT_TIER}}: { id: taskData.effort_tier_id },\n  {{CUSTOMFIELD_ETA_HOURS}}: taskData.eta_hours,\n  {{CUSTOMFIELD_SOURCE_CHANNEL}}: { id: taskData.source_channel_id },\n  {{CUSTOMFIELD_URGENCY}}: { id: taskData.urgency_id },\n  {{CUSTOMFIELD_AI_CONFIDENCE}}: { id: taskData.confidence_id },\n  {{CUSTOMFIELD_LAST_AI_UPDATE}}: new Date().toISOString(),\n  {{CUSTOMFIELD_CATEGORY}}: { id: taskData.category_id }\n};\n\nif (reporterAccountId) {\n  fields.reporter = { accountId: reporterAccountId };\n}\n\nreturn {\n  json: {\n    _jiraPayload: { fields },\n    _reporter_set: reporterAccountId || null,\n    _mentionsCount: adfContent.filter(c => c.type === 'mention').length,\n    summary: taskData.summary,\n    description: taskData.description,\n    effort_tier: taskData.effort_tier,\n    eta_hours: taskData.eta_hours,\n    urgency: taskData.urgency,\n    category: taskData.category,\n    confidence: taskData.confidence,\n    source_channel: taskData.source_channel,\n    requester_email: taskData.requester_email\n  }\n};\n"
+      }
+    }
+  ],
+  "connections": {
+    "Signal Collector (5min)": {
+      "main": [
+        [
+          {
+            "node": "Check Work Hours (CET)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Work Hours (CET)": {
+      "main": [
+        [
+          {
+            "node": "Should Proceed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Proceed?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Unread Emails (MS Graph)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Teams Messages",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip - Not Time Yet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Unread Emails (MS Graph)": {
+      "main": [
+        [
+          {
+            "node": "Extract Email Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Emails?": {
+      "main": [
+        [
+          {
+            "node": "Conversation Grouper",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conversation Grouper": {
+      "main": [
+        [
+          {
+            "node": "Tier 1: Noise Filter (Rules)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier 1: Noise Filter (Rules)": {
+      "main": [
+        [
+          {
+            "node": "Noise or Signal?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Noise or Signal?": {
+      "main": [
+        [
+          {
+            "node": "Log Noise to signal_log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GPT-4o-mini (Agent)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Jira OPS": {
+      "ai_tool": [
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Task Decision Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Decision": {
+      "main": [
+        [
+          {
+            "node": "Map Fields for Create",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Map Fields for Update",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Map Fields for Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Jira Issue": {
+      "main": [
+        [
+          {
+            "node": "Log Created Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Calendar (Next 2 Weeks)": {
+      "main": [
+        [
+          {
+            "node": "Find Free Slots for Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Free Slots for Task": {
+      "main": [
+        [
+          {
+            "node": "Found Free Slots?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Found Free Slots?": {
+      "main": [
+        [
+          {
+            "node": "Create Calendar Block",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Slots Available",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Calendar Block": {
+      "main": [
+        [
+          {
+            "node": "Log Calendar Block",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Fields for Update": {
+      "main": [
+        [
+          {
+            "node": "Add Comment to Jira Issue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Comment to Jira Issue": {
+      "main": [
+        [
+          {
+            "node": "Update Jira Urgency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Jira Urgency": {
+      "main": [
+        [
+          {
+            "node": "Log Updated Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Fields for Skip": {
+      "main": [
+        [
+          {
+            "node": "Log Skipped Signal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Voicenote Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond OK to Voicenote",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Prepare Voicenote Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Voicenote Data": {
+      "main": [
+        [
+          {
+            "node": "Company Relevance Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Company Relevance Check": {
+      "main": [
+        [
+          {
+            "node": "Is Relevant to Company?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GPT-4o-mini (Relevance)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Company Relevance Check",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Relevance Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Company Relevance Check",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Relevant to Company?": {
+      "main": [
+        [
+          {
+            "node": "Restore Voicenote Fields",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Irrelevant Voicenote",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Voicenote Fields": {
+      "main": [
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jira OPS Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare Jira Signal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Jira Signal": {
+      "main": [
+        [
+          {
+            "node": "Tier 2: AI Task Analyzer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Created Task": {
+      "main": [
+        [
+          {
+            "node": "Get Calendar (Next 2 Weeks)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Teams Messages": {
+      "main": [
+        [
+          {
+            "node": "Extract Teams Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Email Items": {
+      "main": [
+        [
+          {
+            "node": "Merge Signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Teams Items": {
+      "main": [
+        [
+          {
+            "node": "Merge Signals",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Signals": {
+      "main": [
+        [
+          {
+            "node": "Has Emails?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier 2: AI Task Analyzer": {
+      "main": [
+        [
+          {
+            "node": "Split Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Tasks": {
+      "main": [
+        [
+          {
+            "node": "Route Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build ADF Body": {
+      "main": [
+        [
+          {
+            "node": "Create Jira Issue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Fields for Create": {
+      "main": [
+        [
+          {
+            "node": "Build ADF Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  }
+}
